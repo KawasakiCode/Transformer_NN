@@ -33,14 +33,16 @@ from network import Transformer, strip_obsolete_keys  # noqa: E402
 
 # Must match main.py for the run that produced the weights file.
 BLOCK_SIZE = 1024
-N_EMBD = 512
+N_EMBD = 1024
 N_HEAD = 16
-HEAD_SIZE = 32
-NUM_BLOCKS = 24
-MLP_HIDDEN = 3072
+HEAD_SIZE = 64
+NUM_BLOCKS = 12
+MLP_HIDDEN = 4096
+ACTIVATION = 'gelu'
+TIE_WEIGHTS = True
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-WEIGHTS = os.path.join(os.path.dirname(HERE), 'transformer_weights.batched.pth')
+WEIGHTS = os.path.join(os.path.dirname(HERE), 'transformer_weights_v2.pth')
 PORT = int(os.environ.get('PORT', 8000))
 
 # The model is a single shared resource on one GPU, and VRAM here is tight
@@ -64,7 +66,8 @@ print(f'Building model and loading {WEIGHTS}...')
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 model = Transformer(vocab_size=tokenizer.n_vocab, n_embd=N_EMBD, block_size=BLOCK_SIZE,
                     num_blocks=NUM_BLOCKS, n_head=N_HEAD, head_size=HEAD_SIZE,
-                    mlp_hidden=MLP_HIDDEN)
+                    mlp_hidden=MLP_HIDDEN, activation=ACTIVATION,
+                    tie_weights=TIE_WEIGHTS)
 state = torch.load(WEIGHTS, map_location='cpu')
 state = {k.removeprefix('_orig_mod.'): v for k, v in state.items()}
 state = strip_obsolete_keys(state)

@@ -1,9 +1,9 @@
 """Training script.
 
-Loads the TinyStories dataset (data.py), builds a Transformer (network.py),
-and trains it with AMP + gradient scaling + gradient accumulation, saving the
-final weights to transformer_weights_v2.pth. Also does periodic train/val loss
-estimation and stops early if val loss rises between checkpoints.
+Loads the FineWeb-Edu dataset (data.py), builds a Transformer (network.py),
+and trains it with AMP + gradient scaling + gradient accumulation under a
+warmup + cosine learning-rate schedule. Saves the best-validation weights to
+transformer_weights_v2.pth and resumable checkpoints to the D drive.
 
 How to safely change parameters:
 - n_embd, n_head, head_size, num_blocks, mlp_hidden: passed straight through
@@ -17,14 +17,13 @@ How to safely change parameters:
   fixed) if you hit CUDA out-of-memory; the loss is divided by
   gradient_accumulation_steps before backward() specifically so the
   accumulated gradient magnitude matches a single batch of that effective size.
-- max_iters is a ceiling, not a target - the early-stopping check (every 1000
-  iters) breaks the loop as soon as val loss increases versus the previous
-  checkpoint, so raising max_iters mainly matters for architectures that are
-  still improving late in training (e.g. deeper configs).
+- max_iters is the total token budget expressed in iterations, and
+  lr_decay_iters should match it so the cosine schedule ends where training
+  does. session_iters controls how much of that budget one run covers.
 - Increasing n_embd/num_blocks/n_head raises both VRAM usage and wall-clock
-  time per iteration - deeper configs (more num_blocks) in particular were
-  observed to take ~10x longer than shallow ones at a similar parameter count,
-  since more sequential layers must run per forward/backward pass.
+  time per iteration. Depth costs more time than width at a similar
+  parameter count, since each extra block adds sequential work to every
+  forward and backward pass.
 - torch.compile() will re-trace/recompile whenever the model architecture or
   input shapes change, adding startup latency (visible as a long pause before
   the first iterations tick over) - this is a one-time cost, not a sign
@@ -32,8 +31,7 @@ How to safely change parameters:
 """
 
 from network import Transformer, strip_obsolete_keys
-from data import (generate_fineweb_edu_dataset, generate_tinystories_dataset,
-                  get_batch, BatchPrefetcher)
+from data import generate_fineweb_edu_dataset, get_batch, BatchPrefetcher
 import torch
 import os
 import math
@@ -150,24 +148,22 @@ if __name__ == "__main__":
     micro_batch = 8
     gradient_accumulation_steps = 8
 
-    # v2 architecture: GPT-2's shape rather than v1's deep-and-narrow 24x512.
-    # Measured 8,076 tok/s at 76% peak VRAM, against v1's 10,527 tok/s at
-    # 153M - fewer, wider layers use the GPU better per parameter. The ~15M
-    # parameter ablation that originally chose deep-and-narrow does not hold
-    # at this scale.
+    # GPT-2-style shape: 12 wide blocks rather than many narrow ones. Wider
+    # layers keep the GPU busier per parameter, and fewer blocks shorten the
+    # sequential chain of kernel launches. Measured 8,076 tok/s at
+    # micro_batch=8.
     n_embd = 1024
     n_head = 16
     head_size = 64          # n_embd // n_head, GPT-2's convention
     num_blocks = 12
     mlp_hidden = 4096       # 4x n_embd, GPT-2's convention
-    activation = 'gelu'     # GPT-2 uses GELU; v1 used ReLU
+    activation = 'gelu'     # GPT-2's activation
 
     # Tying the input embedding to the output projection is GPT-2's design and
     # helps at this scale, since the embedding then receives gradient from both
-    # the input and output paths. It also removes vocab_size * n_embd = 51.5M
-    # parameters, which is why this is 204M rather than 255M. Set False for an
-    # untied 255M model: slower (7,631 vs 8,076 tok/s) and 84% peak VRAM
-    # instead of 76%.
+    # the input and output paths. It also saves vocab_size * n_embd = 51.5M
+    # parameters, bringing the model to 204M. Set False for an untied 255M
+    # model, which measured slower (7,631 tok/s) and needs more VRAM.
     tie_weights = True
 
     model = Transformer(vocab_size=vocab_size, block_size=block_size, n_embd=n_embd,
@@ -178,22 +174,19 @@ if __name__ == "__main__":
     model = torch.compile(model)
 
 
-    # Learning rate schedule. The constant 1e-3 this replaces was high for a
-    # model this size and, with no decay, left training oscillating around a
-    # minimum it could never settle into - train and val both stuck at ~3.45
-    # with no gap between them. max_lr is applied via get_lr() every
-    # iteration, so the lr baked into a resumed optimizer state is ignored.
+    # Learning rate schedule: linear warmup, then cosine decay to min_lr. A
+    # constant rate leaves training oscillating around a minimum it cannot
+    # settle into; the decay is what lets it converge. max_lr is applied via
+    # get_lr() every iteration, so the lr baked into a resumed optimizer state
+    # is ignored.
     max_lr = 6e-4
-    # max_lr/10, the usual ratio. v1 used max_lr/100 to anneal deeper on what
-    # was its final push; the standard ratio is the better default here because
-    # it leaves the option of extending the run without the rate being pinned
-    # so low that further iterations accomplish nothing.
+    # max_lr/10, the usual ratio. A lower floor anneals slightly deeper but
+    # leaves almost no room to extend the run afterwards.
     min_lr = 6e-5
     # 2000 optimizer steps at accum=8, the conventional amount. Warmup is
-    # measured in iterations here but matters per optimizer step. It never
-    # actually applied in v1, because every session resumed past it - this is
-    # the first run where it does the real work of letting Adam's moment
-    # estimates settle before full-size steps land on random weights.
+    # measured in iterations here but matters per optimizer step. It lets
+    # Adam's moment estimates settle before full-size steps land on randomly
+    # initialised weights. Resumed sessions past this point skip it.
     warmup_iters = 16000
 
     # beta2=0.95 rather than the 0.999 default. 0.999 averages the squared
@@ -210,8 +203,8 @@ if __name__ == "__main__":
 
     scaler = torch.amp.GradScaler('cuda')
 
-    # max_iters is the ABSOLUTE target (one epoch over the ~10B token
-    # dataset). session_iters is how many iterations this particular run
+    # max_iters is the ABSOLUTE target. session_iters is how many iterations
+    # this particular run
     # does before stopping cleanly - set it to roughly what fits in the time
     # the machine is left on, so the run ends on its own terms (saving a
     # final checkpoint) instead of being killed mid-write. Progress toward
@@ -226,7 +219,7 @@ if __name__ == "__main__":
     # the right side to err on when model size is capped by hardware. If you
     # change this, change lr_decay_iters to match - the cosine's shape depends
     # on where the end is, and stopping short of it leaves the model
-    # un-annealed (the mistake v1 made at 800k).
+    # un-annealed.
     max_iters = 1220000
     session_iters = 30000      # about one 9h night at 8,076 tok/s
 
@@ -323,17 +316,14 @@ if __name__ == "__main__":
         # The load is inside the try as well, not just the probe. A checkpoint
         # from a different architecture reads fine and reports a valid 'iter',
         # then fails on load_state_dict with unexpected keys - which without
-        # this would be an uncaught crash at startup rather than a skip. That
-        # is exactly what a v1 per-head checkpoint does to the batched model.
+        # this would be an uncaught crash at startup rather than a skip.
         try:
             ckpt = torch.load(best_path, map_location='cpu')
             model.load_state_dict(strip_obsolete_keys(ckpt['model']))
             optimizer.load_state_dict(ckpt['optimizer'])
             scaler.load_state_dict(ckpt['scaler'])
             start_iter = ckpt['iter'] + 1
-            # Checkpoints written before this key was renamed store it as
-            # 'prev_val_loss'; fall back so existing checkpoints still load.
-            best_val_loss = ckpt.get('best_val_loss', ckpt.get('prev_val_loss', float('inf')))
+            best_val_loss = ckpt.get('best_val_loss', float('inf'))
             del ckpt
             torch.cuda.empty_cache()
             print(f"Resumed at iteration {start_iter} from {best_path}, best_val_loss={best_val_loss:.4f}")
@@ -410,11 +400,9 @@ if __name__ == "__main__":
         if iter % eval_every == 0 and iter != 0:
             losses = estimate_loss(train_data, test_data, model, block_size, batch_size, micro_batch)
 
-            # Only a new all-time best overwrites the saved weights. The old
-            # code reassigned best_val_loss on every eval, so it compared
-            # against the PREVIOUS eval instead of the best ever - a 3.31 model
-            # could be overwritten by a later 3.33 one just because the eval
-            # before it happened to be 3.35.
+            # Only a new all-time best overwrites the saved weights. Comparing
+            # against the previous eval instead would let a worse model
+            # overwrite a better one whenever the eval in between dipped.
             improved = losses['val'] < best_val_loss
             if improved:
                 best_val_loss = losses['val']

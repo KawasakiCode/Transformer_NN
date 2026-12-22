@@ -1,218 +1,235 @@
-# A 153M-parameter transformer, pretrained from scratch on one consumer GPU
+# A 204M-parameter transformer, pretrained from scratch on one consumer GPU
 
-A decoder-only GPT-style language model written from scratch in PyTorch —
-including hand-rolled multi-head causal self-attention — and pretrained from
-random initialisation on roughly 2.5 billion tokens of filtered educational
-web text.
+A decoder-only GPT-style language model written from scratch in PyTorch,
+including its multi-head causal self-attention, and pretrained from random
+initialisation on 10 billion tokens of filtered educational web text.
 
-All training was done on a **single AMD Radeon RX 7600 with 8GB of VRAM**, in
-overnight sessions over several weeks. The engineering constraint, not the
-model, is the point of the project: most of the work went into making a model
-of this size train at all on a card this small.
+All training ran on a **single AMD Radeon RX 7600 with 8GB of VRAM**, in
+overnight sessions over roughly two months. The engineering constraint is the
+point of the project: most of the work went into making a model of this size
+train at all on a card this small, and then into making it train fast.
 
-> **Two models, one repository.** The results below are from **v1 (153M
-> parameters)**, which is finished and is what the published weights contain.
-> The code in this repository is currently configured for **v2 (204M
-> parameters)**, a from-scratch retrain that is in progress — see
-> [Current state](#current-state-of-this-repository).
-
-## Result — v1, 153M parameters
+## Result
 
 | | |
 |---|---|
-| Parameters | **152,849,489** (GPT-2 small is 124M) |
-| Best validation loss | **3.2659** (perplexity ≈ 26.2) |
-| Training tokens | **~2.5B** (~16 tokens per parameter) |
-| Iterations | ~1.25M at 2,048 tokens each |
-| Dataset | [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), the `sample-10BT` subset (a 10B-token sample, of which ~2.5B was consumed) |
+| Parameters | **203,631,616** (GPT-2 small is 124M) |
+| Best validation loss | **2.9344** (perplexity ≈ 18.8) |
+| Lowest training loss | 2.92 |
+| Training tokens | **9.99B** (~49 tokens per parameter) |
+| Iterations | 1,220,000 at 8,192 tokens each |
+| Dataset | [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), `sample-10BT` subset |
 | Tokenizer | GPT-2 BPE, 50,257 tokens (`tiktoken`) |
 | Context length | 1,024 tokens |
 | Hardware | 1 × RX 7600, 8GB, ROCm |
 
-The token count is approximate: `micro_batch` was reduced from 8 to 4 to 2
-during early training while diagnosing out-of-memory failures, so tokens per
-iteration was not constant across the run.
-
-Perplexity is reported on this model's own held-out split and is **not**
-comparable to published GPT-2 numbers — different corpus, different
-distribution. FineWeb-Edu is cleaner and more uniform than WebText, so lower
+Perplexity is measured on this model's own held-out split and is **not**
+comparable to published GPT-2 numbers. The corpus and its distribution
+differ, and FineWeb-Edu is cleaner and more uniform than WebText, so lower
 numbers come more easily.
 
-### Architecture
+The token budget is about 1.1 passes over the 8.95B-token train split, and
+deliberately past the Chinchilla-optimal ~20 tokens per parameter. When model
+size is capped by hardware, training longer is the remaining lever.
+
+**Weights.** The trained weights are 815MB in fp32
+(`transformer_weights_v2.pth`). They are not committed here, because GitHub
+rejects files over 100MB.
+
+## Architecture
+
+GPT-2's design at a larger width: pre-norm residual blocks, GELU, learned
+positional embeddings, and an output projection that shares its weights with
+the input embedding.
 
 | Setting | Value |
 |---|---|
-| `n_embd` | 512 |
-| `num_blocks` | 24 |
-| `n_head` | 16 |
-| `head_size` | 32 (decoupled from `n_embd`; attention width 512) |
-| `mlp_hidden` | 3072 (6× `n_embd`) |
+| `n_embd` | 1024 |
+| `num_blocks` | 12 |
+| `n_head` × `head_size` | 16 × 64 |
+| `mlp_hidden` | 4096 (4× `n_embd`) |
+| Activation | GELU |
+| Embeddings | tied (input embedding = output projection) |
+| Initialisation | GPT-2: std 0.02, residual projections scaled by 1/√(2·`num_blocks`) |
 | `block_size` | 1024 |
 | Optimizer | AdamW, `betas=(0.9, 0.95)`, `weight_decay=0.01` |
-| LR schedule | linear warmup → cosine decay, 6e-4 → 6e-6 |
-| Gradient clipping | 1.0 (on unscaled gradients) |
+| LR schedule | linear warmup over 16,000 iterations, then cosine decay 6e-4 → 6e-5 |
+| Gradient clipping | 1.0, on unscaled gradients |
 | Precision | fp16 autocast with `GradScaler` |
-| Effective batch | 64 sequences (`micro_batch=2` × `grad_accum=32`) |
-
-The deep-and-narrow shape came from an earlier ablation at a ~15M parameter
-budget, where spending parameters on depth and attention heads beat spending
-them on embedding width. **That conclusion does not survive at this scale** —
-benchmarking later showed `12×1024` to be both larger and 17% faster than
-`24×512`. See [Current state](#current-state-of-this-repository).
+| Effective batch | 64 sequences (`micro_batch=8` × `grad_accum=8`) |
 
 ```mermaid
 flowchart TB
-    ids["token ids&nbsp;(B, 1024)"] --> temb["token embedding<br/>50257 × 512"]
-    pos["positions 0…T-1"] --> pemb["position embedding<br/>1024 × 512"]
+    ids["token ids&nbsp;(B, 1024)"] --> temb["token embedding<br/>50257 × 1024"]
+    pos["positions 0…T-1"] --> pemb["position embedding<br/>1024 × 1024"]
     temb --> sum(("+"))
     pemb --> sum
-    sum --> blocks["24 × Block<br/><i>gradient checkpointed</i>"]
+    sum --> blocks["12 × Block<br/><i>gradient checkpointed</i>"]
     blocks --> lnf["LayerNorm"]
-    lnf --> proj["output projection<br/>512 × 50257"]
+    lnf --> proj["output projection<br/>1024 × 50257"]
     proj --> loss["chunked cross-entropy<br/>1024 rows at a time"]
+    temb -.-|shared weights| proj
 ```
 
-Each of the 24 blocks, pre-norm with residual connections:
+Each of the 12 blocks, pre-norm with residual connections:
 
 ```mermaid
 flowchart LR
     x(("x")) --> ln1["LayerNorm"]
-    ln1 --> sa["causal self-attention<br/>16 heads × 32"]
+    ln1 --> sa["causal self-attention<br/>16 heads × 64"]
     sa --> r1(("+"))
     x --> r1
     r1 --> ln2["LayerNorm"]
-    ln2 --> mlp["MLP<br/>512 → 3072 → 512"]
+    ln2 --> mlp["MLP, GELU<br/>1024 → 4096 → 1024"]
     mlp --> r2(("+"))
     r1 --> r2
     r2 --> out(("out"))
 ```
 
-## What it can do
+## Sample output
 
-- **Fluent, grammatical English.** Reliable: agreement, punctuation, clause
-  structure all hold together.
-- **Topical coherence** across a couple of paragraphs.
-- **Register matching.** It writes like an explanatory encyclopedia article,
-  because that is what FineWeb-Edu is.
-- **Weak recall of very common facts.** "The capital of France is Paris" is
-  correct. Little beyond that tier is.
+Unedited continuations, with the default sampling settings (temperature 0.8,
+top-p 0.9, repetition penalty 1.15). The prompt is in bold.
 
-A representative sample, and a fair summary of the model's character:
+> **Photosynthesis is the process by which** carbon and oxygen are exchanged in
+> plants. The process of photosynthesis takes place in two ways:
+> - Light – This occurs when carbon dioxide is released from the air into the
+>   form of carbohydrates, and is carried to the interior of the plant.
 
-> Tokyo is the capital of Japan and is located on the island of Hokusai in the
-> far north of Japan (modern day Korea).
+> **The French Revolution began when** the Bourbons and the aristocracy in
+> France proclaimed the National Assembly to have a new constitution. They
+> decided that the only way to prevent revolution was by declaring the National
+> Assembly dissolved.
 
-Correct core fact, confidently invented specifics.
+Fluent, structured, on topic and in the voice of an explanatory article, with
+the facts confidently scrambled. That is a fair summary of the model.
 
-## What it cannot do
+## What it can and cannot do
 
-These are structural, not prompting problems:
+It writes **fluent, grammatical English**, keeps **topical coherence** across a
+couple of paragraphs, and **matches register**: given the opening of an
+explanatory article, it continues in that voice, because that is what
+FineWeb-Edu contains.
+
+What it cannot do is structural rather than a prompting problem:
 
 | Limitation | Cause |
 |---|---|
-| Answer questions or follow instructions | No instruction tuning. It is a base model: it continues text rather than responding to it |
-| Produce reliable facts | 153M parameters on ~2.5B tokens. It confabulates names, dates and places freely |
-| Arithmetic, logic, multi-step reasoning | Requires orders of magnitude more scale |
-| Stop on its own | No `<\|endoftext\|>` token was inserted between documents during tokenization, so the model has never seen one and cannot predict one |
-| Write code | Essentially none present in FineWeb-Edu |
-| Hold a conversation | Base model, no dialogue format in training |
+| Answer questions or follow instructions | No instruction tuning. It is a base model, so it continues text rather than responding to it |
+| Produce reliable facts | 204M parameters. It invents names, dates and mechanisms freely |
+| Arithmetic, logic, multi-step reasoning | Needs far more scale |
+| Stop on its own | No `<\|endoftext\|>` token was inserted between documents during tokenization, so it has never seen one |
+| Write code | FineWeb-Edu contains almost none |
+| Hold a conversation | No dialogue format in training |
 
-Left to sample freely it also falls into **verbatim repetition loops**, the
-best-documented failure mode of small base models. Nucleus sampling (`top_p`)
-plus a repetition penalty suppresses it; the UI exposes both.
+Sampled freely it falls into **verbatim repetition loops**, the
+best-documented failure of small base models. Nucleus sampling (`top_p`) plus a
+repetition penalty suppresses this, and both are exposed in the UI.
 
 ## Running it
 
 ```bash
-# train / resume (resumes automatically from the newest valid checkpoint)
+# train / resume (resumes from the newest valid checkpoint automatically)
 HSA_OVERRIDE_GFX_VERSION=11.0.0 python3 -u main.py | tee -a training_log.txt
 
 # generate from the command line
-python3 generate.py "Photosynthesis is the process by which"
+HSA_OVERRIDE_GFX_VERSION=11.0.0 python3 generate.py "Photosynthesis is the process by which"
 
-# web UI with sampling controls
-python3 ui/server.py
+# browser UI with sampling controls
+HSA_OVERRIDE_GFX_VERSION=11.0.0 python3 ui/server.py
 ```
 
-See [ui/README.md](ui/README.md) for the interface.
+Ctrl+C during training opens a menu to save a checkpoint and exit, or abort
+without saving. See [ui/README.md](ui/README.md) for the interface.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `attention.py` | `Head` and `MultiHeadAttention` |
-| `network.py` | `Transformer`, chunked loss, streaming sampler |
-| `data.py` | FineWeb-Edu streaming download, tokenization, memory-mapped batching |
-| `main.py` | Training loop, LR schedule, checkpoint/resume |
-| `generate.py` | CLI sampling |
-| `convert_checkpoint.py` | Converts per-head checkpoints to the batched-attention layout |
-| `ui/` | Browser UI (standard library only) |
+| `attention.py` | Batched multi-head causal self-attention |
+| `network.py` | `Transformer`, GPT-2 initialisation, chunked loss, streaming sampler |
+| `data.py` | FineWeb-Edu streaming download, tokenization, memory-mapped batching, prefetcher |
+| `main.py` | Training loop, LR schedule, checkpoint/resume, Ctrl+C menu |
+| `generate.py` | Command-line sampling |
+| `ui/` | Browser UI, standard library only |
 
-## Fitting 153M parameters into 8GB
+## Fitting it into 8GB
 
-Most of the project's difficulty. Where the 8GB actually went, before any of
-the fixes below — note that the redundant causal masks were larger than the
-model's own weights:
+AdamW needs **16 bytes per parameter resident** before a single activation:
+fp32 weights, fp32 gradients, and two fp32 moment buffers. At 204M parameters
+that is 3.26GB of the card gone before any work happens. Measured peak at
+`micro_batch=8`:
 
 ```mermaid
-pie showData title VRAM at 153M params, before optimisation (MB)
-    "activations + compile workspace" : 3650
-    "causal masks (redundant)" : 1610
-    "AdamW moments (m, v)" : 1222
-    "weights (fp32)" : 611
-    "gradients (fp32)" : 611
+pie showData title VRAM at peak, micro_batch=8 (MB)
+    "activations + workspace" : 3661
+    "AdamW moments (m, v)" : 1629
+    "weights (fp32)" : 815
+    "gradients (fp32)" : 815
 ```
 
-A 153M-parameter model needs **16 bytes per parameter resident** before a
-single activation — weights, gradients, and AdamW's two moment buffers, all
-fp32 — which is 2.44GB of an 8GB card spent before any work happens.
+That is 6.92GB, about 87% of the card. Four things make it fit:
 
-In rough order of how much each fix mattered:
+**Chunked cross-entropy.** The output projection produces a
+`(batch × seq, 50257)` logits tensor, a large single allocation that scales
+with batch size and that gradient checkpointing does not touch.
+`network.py` computes the projection and the loss in 1024-row chunks and
+accumulates the sum, so this step's peak memory no longer grows with the
+batch.
 
-**Chunked cross-entropy loss.** The output projection produces a
-`(batch × seq, 50257)` logits tensor — ~786MB in one allocation at
-`micro_batch=4`, independent of model size and untouched by gradient
-checkpointing. `network.py` now computes the final projection and loss in
-1024-row chunks, accumulating the sum, so peak memory no longer scales with
-batch size at that step.
+**Gradient checkpointing.** Storing activations for all 12 blocks at once does
+not fit. Each block's internals are discarded after its forward pass and
+recomputed during backward, which costs roughly 20-30% extra compute.
 
-**Gradient checkpointing.** Storing activations for all 24 blocks
-simultaneously does not fit. Each block's internals are now discarded after
-its forward pass and recomputed during backward, trading roughly 20-30% extra
-compute for the memory.
+**No stored attention masks.** Causal masking happens inside
+`F.scaled_dot_product_attention(..., is_causal=True)`, which also dispatches to
+a fused flash-attention kernel on this GPU. The fused path never materialises
+the `(batch, heads, 1024, 1024)` attention matrix. Benchmarked at batch 16, 16
+heads and 1,024 tokens, the fused kernel took 5.5ms and 68MB against 69ms and
+2.7GB for the unfused implementation.
 
-**Per-head causal masks were wasting 1.61GB.** The mask buffer was registered
-inside each attention head, so 384 identical 1024×1024 float32 triangles sat
-resident in VRAM — 20% of the card, and larger than the parameters
-themselves. Replaced with `F.scaled_dot_product_attention(..., is_causal=True)`,
-which masks internally.
+**Knowing when AdamW allocates.** Adam creates its moment buffers *lazily, on
+the first `optimizer.step()`*. With gradient accumulation that is iteration 7,
+not iteration 0, so a configuration can run cleanly for several iterations and
+then fail at the same point every time. It looks like a data bug and is not.
 
-**AdamW's hidden cost, and when it appears.** Parameters, gradients and
-AdamW's two moment buffers need 16 bytes per parameter, all resident — 2.44GB
-here before a single activation. Worse, Adam allocates its moment buffers
-*lazily, on the first `optimizer.step()`*, which with gradient accumulation
-is iteration 31, not iteration 0. Training appeared to run fine and then died
-at a consistent iteration, which looked like a data bug and was not.
+## Throughput
+
+Every iteration processes 8,192 tokens, at 8,076 tokens per second in
+benchmarks. Three profiling results shaped the configuration:
+
+**Batch size stopped mattering once the GPU was saturated.** Time per
+iteration scaled linearly with `micro_batch`, so tokens per second was flat. Spare VRAM cannot be turned into speed on a saturated card, which is why
+it went into model capacity instead.
+
+**Shape mattered more than parameter count.** At a similar parameter count, 12
+wide blocks ran 17% faster than 24 narrow ones. Wider matmuls keep the GPU
+busier, and fewer blocks shorten the sequential chain of kernel launches.
+
+**Attention heads are computed in one projection.** Computing each head
+separately issues a matmul far too small to occupy the GPU. Folding the heads
+into the tensor shape cuts the attention projections in a forward pass from
+576 (12 blocks × 16 heads × 3) to 36.
 
 ## ROCm-specific problems
 
 Documented because they cost days and are poorly covered elsewhere.
 
-**`gfx1102` has no prebuilt kernels.** The RX 7600 reports as `gfx1102`, which
-the ROCm PyTorch build ships no compiled kernels for. The failure is a
-segfault with no Python traceback, not a clear error. Fix:
+**`gfx1102` has no prebuilt kernels.** The RX 7600 reports as `gfx1102`, and
+the ROCm PyTorch build ships no compiled kernels for it. The failure is a
+segfault with no Python traceback rather than a clear error. Fix:
 
 ```bash
 HSA_OVERRIDE_GFX_VERSION=11.0.0
 ```
 
-which presents the card as `gfx1100`. Required for anything to run at all.
+This presents the card as `gfx1100`, and nothing runs without it.
 
 **`expandable_segments:True` crashes the driver.** The allocator flag PyTorch
-itself recommends in its OOM message triggers a hard GPU page fault and core
+recommends in its own OOM message triggers a hard GPU page fault and a core
 dump on this stack. It relies on virtual-memory APIs that are mature on CUDA
-and not here — plausibly made worse by the GFX version override, since memory
-mapping is more hardware-specific than compute kernels. Do not use it.
+and not here, plausibly made worse by the GFX override, since memory mapping is
+more hardware-specific than compute kernels. Do not use it.
 
 **The desktop and the training job share the GPU.** Under memory pressure the
 display driver loses its own framebuffer allocation:
@@ -221,161 +238,78 @@ display driver loses its own framebuffer allocation:
 amdgpu_dm_plane_helper_prepare_fb *ERROR* Failed to pin framebuffer with error -12
 ```
 
-`-12` is `ENOMEM`. This takes down the compositor and logs the user out.
-Closing a second monitor measurably helps; routing display output through an
-integrated GPU would fix it properly.
+`-12` is `ENOMEM`. It takes down the compositor and logs the user out. Closing a
+second monitor helps. Routing display output through an integrated GPU would
+fix it properly.
 
 ## Checkpointing, the hard way
 
-The training drive is NTFS, mounted on Linux via `ntfs3`, bind-mounted into
-Docker. That combination lost data three times, and each failure needed a
-different fix:
+The training drive is an NTFS hard disk, mounted on Linux via `ntfs3` and
+bind-mounted into Docker. That combination lost data three times, and each
+failure needed a different fix:
 
 1. **Non-atomic writes.** A crash mid-`torch.save()` corrupts the only
-   checkpoint. Now writes to a temp file and `os.replace()`s it over the real
-   one — rename is atomic, so a good checkpoint is never half-overwritten.
-2. **Writes that looked saved but weren't.** A file can be readable with the
-   correct size while existing only in the page cache; an abrupt container
-   restart loses it. Now `fsync()`s before the rename.
-3. **A `SIGKILL` mid-rename corrupted the file record itself.** Not
-   recoverable by atomicity or `fsync` — the filesystem driver was interrupted
-   mid metadata transaction, leaving a directory entry that `stat()` rejects
-   with `EINVAL`. Now two checkpoints are written alternately, so a corrupted
-   write costs 500 iterations instead of everything.
+   checkpoint. Writes now go to a temp file that `os.replace()` moves over the
+   real one. Rename is atomic, so a good checkpoint is never half-overwritten.
+2. **Writes that looked saved but weren't.** A file can be readable at the
+   correct size while existing only in the page cache, and an abrupt container
+   restart loses it. Writes now `fsync()` before the rename.
+3. **A `SIGKILL` mid-rename corrupted the file record itself.** Atomicity and
+   `fsync` cannot recover this. The filesystem driver was interrupted in the
+   middle of a metadata transaction, leaving a directory entry that `stat()`
+   rejects with `EINVAL`. Two checkpoints are now written alternately, so a
+   corrupted write costs 500 iterations instead of everything.
 
-Also worth knowing: a bind mount does not pick up a filesystem mounted at the
-host path *after* the container started. When the drive silently unmounted
-mid-run, writes went to the directory underneath it — which lived on a 3GB
-tmpfs — filling RAM and wedging Docker. And resuming is more memory-hungry
-than starting fresh, because `optimizer.load_state_dict()` restores Adam's
-moment buffers immediately rather than deferring them.
+Two more traps are worth knowing. A bind mount does not pick up a filesystem
+mounted at the host path *after* the container starts: when the drive silently
+remounted under a different name, writes went to the empty directory
+underneath, which lived on a 3GB tmpfs, and filled RAM until Docker wedged.
+`data.py` now refuses to tokenize into a directory with under 50GB free. And
+resuming needs more memory than starting fresh, because
+`optimizer.load_state_dict()` restores Adam's moment buffers immediately
+instead of deferring them.
 
-Ctrl+C now saves a checkpoint before exiting, and sessions stop after a set
-number of iterations so a run ends on its own terms rather than being killed.
+## How it got here
 
-## Current state of this repository
+This is the second model. The first, a 153M-parameter version on the same
+hardware and dataset, set the baseline:
 
-The v1 results above are final. The code here is now configured for **v2**, a
-from-scratch retrain currently running, after profiling established that the
-bottleneck had moved from memory to throughput and that v1's architecture was
-the wrong shape for the hardware.
-
-| | v1 (finished) | v2 (in progress) |
+| | First model | This model |
 |---|---|---|
-| Parameters | 152,849,489 | **203,585,000** |
-| Shape | 24 × 512 | **12 × 1024** |
-| Attention | 16 heads × 32 | 16 heads × 64 (`n_embd // n_head`) |
-| MLP hidden | 3072 (6×) | **4096 (4×)** |
-| Activation | ReLU | **GELU** |
-| Embeddings | untied | **tied** (input ↔ output, GPT-2 style) |
-| Initialisation | PyTorch defaults | **GPT-2: std 0.02, residuals scaled 1/√(2L)** |
-| Throughput | 10,527 tok/s | 8,076 tok/s |
-| Peak VRAM | ~75% | ~87% |
-| Token budget | ~2.5B | **10B** (≈38 overnight sessions) |
+| Parameters | 152,849,489 | 203,631,616 |
+| Shape | 24 × 512 | 12 × 1024 |
+| Training tokens | ~2.5B | 9.99B |
+| Best validation loss | 3.2659 | **2.9344** |
+| Perplexity | 26.2 | **18.8** |
 
-**Weights.** v1's trained weights are 611MB in the batched-attention layout
-(`transformer_weights.batched.pth`, 152,849,489 parameters, fp32). They are
-not in this repository — GitHub rejects files above 100MB and free Git LFS
-allows 1GB total — so they are hosted separately. v2 will write
-`transformer_weights_v2.pth` on each validation improvement.
+A **28% reduction in perplexity**. The redesign came from profiling the first
+model rather than from assumptions, and three findings drove it.
 
-Three findings from profiling drove the v2 design, each measured rather than
-assumed:
+**An ablation result reversed at scale.** The first model's deep-and-narrow
+shape came from a sweep at ~15M parameters, where spending parameters on depth
+beat spending them on width. Re-measured at ~150M, the conclusion inverted:
+wide-and-shallow was both larger and faster.
 
-**The architecture ablation inverted at scale.** v1's deep-and-narrow shape
-came from a ~15M-parameter sweep. Re-benchmarked at this size, `12×1024` is
-both larger (163M vs 153M) *and* 17% faster than `24×512` — fewer, wider
-layers use the GPU better, and halving the depth halves the sequential chain
-of kernel launches.
-
-**Batch size stopped mattering.** Measured throughput is flat at ~11,400
-tok/s from `micro_batch=8` through 16 — perfectly linear scaling, meaning the
-GPU is saturated and spare VRAM cannot be converted into speed. This settled
-an open question: capacity, not batch size, is what the remaining memory buys.
+**1.61GB of VRAM was holding identical copies of one matrix.** The first model
+stored its causal mask as a buffer inside every attention head: 384 identical
+1024×1024 triangles, 20% of the card and more than the model's own weights.
+Moving to `scaled_dot_product_attention` removed them and also cut the weights
+file from 2.22GB to 611MB.
 
 **Weight tying silently broke initialisation.** `nn.Embedding` defaults to
 `normal_(0, 1)` while `nn.Linear` gives std ≈ 0.018, so sharing one matrix
-between them left the output projection ~55× too large and the loss at
-initialisation at **646 instead of ln(50257) = 10.82**. Caught by a smoke test
-before the run started; fixed with GPT-2's explicit initialisation.
+under PyTorch's defaults left the output projection ~55× too large. The loss
+at initialisation came out at **646 instead of ln(50257) = 10.82**. A smoke test
+caught it before the run started, and GPT-2's explicit initialisation fixed
+it.
 
-## What v2 changes, in detail
+## Next steps
 
-**1. Batch the attention heads — DONE.** `MultiHeadAttention` used to loop over
-16 heads in Python, each doing three separate `(2048, 512) @ (512, 32)`
-matmuls: 1,152 tiny matmuls per forward pass across the model, where one
-batched projection per layer needs 72. Each was far too small to occupy the
-GPU, making the model **launch-bound rather than compute-bound**. The heads are
-now folded into the tensor shape and a single
-`scaled_dot_product_attention` call covers all of them.
-
-This was a lossless weight reshuffle rather than a retrain — stacking the 16
-per-head `(32, 512)` matrices along dim 0 gives exactly the batched
-`(512, 512)` matrix. `convert_checkpoint.py` performs the conversion and
-proves it: it runs the old per-head computation and the new batched one on
-identical input and compares.
-
-```
-tensors: 1782 -> 318  (24 attention layers)
-weights: 152,849,489 -> 152,849,489   (identical)
-dropped: 402,653,184 values of obsolete causal masks (1.61 GB)
-max |old - new| = 4.768e-06   PASS
-```
-
-A side benefit: dropping the mask buffers took the weights file from
-**2.22GB to 611MB**, which is what makes it distributable at all — GitHub
-rejects files over 100MB and Git LFS caps at 2GB.
-
-**2. Spend the freed 1.61GB on a larger `micro_batch` — to be measured.**
-`micro_batch=2` could not saturate the GPU regardless of the above. It is now
-set to 4 with `gradient_accumulation_steps=16`, holding the effective batch at
-64 so learning behaviour is unchanged. The open question is how high it can go
-before OOM, which is the measurement that should decide whether to grow the
-model at all.
-
-**3. More tokens — DONE.** `sample-10BT` was never exhausted; v1 consumed
-about 2.5B of the ~9.9B tokens available. v2 targets 10B, roughly 1.1 passes
-over the train split. `sample-100BT` is a one-string change, though 100B tokens is
-200GB tokenized and needs the disk for it.
-
-**4. Insert `<|endoftext|>` between documents** when tokenizing, so the model
-can learn that texts end.
-
-**5. Tie the input and output embeddings.** `ln_head.weight =
-token_embedding_table.weight`, as GPT-2 does. Frees **25.7M parameters, 17% of
-the model**, and is known to help at small scale because the embedding
-receives gradient from both the input and output paths.
-
-**6. Reconsider the shape.** 24 layers × 512 wide is deep-and-narrow; GPT-2
-small is 12 × 768 at a comparable budget. The ablation that chose this shape
-was run at ~15M parameters, and that result may not hold at 10× the scale.
-
-### Should v2 have more parameters?
-
-None of the fixes above change the parameter count by themselves — head
-batching is a storage reshuffle, and freed VRAM and extra data don't alter
-model size. So by default v2 stays at 153M.
-
-Whether to grow it depends entirely on **how many more tokens the throughput
-fixes actually buy**, because parameters and tokens should scale together. v1
-trained at ~16 tokens per parameter; growing the model without growing the
-token budget proportionally makes it *worse*, not better — a 300M model on the
-same ~2.5B tokens would be badly undertrained at ~8 tokens/param.
-
-The 8GB card sets a hard ceiling, since AdamW needs 16 bytes per parameter
-resident before any activations:
-
-| Params | Fixed VRAM | Left for activations | Tokens needed (~20/param) |
-|---|---|---|---|
-| 153M | 2.44GB | 5.56GB | 3.1B |
-| 200M | 3.20GB | 4.80GB | 4.0B |
-| 250M | 4.00GB | 4.00GB | 5.0B |
-| 300M | 4.80GB | 3.20GB | 6.0B |
-| 385M | 6.16GB | 1.84GB | 7.7B |
-
-**Recommended order: fix throughput first, measure the new tokens/hour, and
-only then pick a size.** If the fixes land a 3× speedup and the same
-wall-clock budget, that's roughly 7.7B tokens, which would justify ~250-300M
-parameters. If they land 1.5×, stay near 153M and simply train it properly.
-Either way, weight tying and a better shape are free quality at any size, and
-worth doing before reaching for a bigger number.
+- **Instruction tuning.** Fine-tuning on prompt/response pairs that terminate
+  is what would let the model answer and stop. It needs a small dataset and a
+  few epochs, so hours rather than weeks.
+- **`<|endoftext|>` between documents.** Training windows currently straddle
+  document boundaries. Fixing it needs a full re-tokenize, so it belongs with
+  the next dataset rebuild.
+- **More data.** The `sample-100BT` subset is a one-line change to `data.py`,
+  though at 200GB tokenized it needs the disk to match.

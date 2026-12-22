@@ -69,11 +69,11 @@ If output loops, raise the repetition penalty toward 1.3 or temperature toward
 Fluent, grammatical, topically consistent prose that confidently invents
 names, dates and facts. A representative sample:
 
-> Tokyo is the capital of Japan and is located on the island of Hokusai in the
-> far north of Japan (modern day Korea).
+> Volcanoes form when air from the sea comes into contact with rock and
+> volcanic ash, forming a volcano.
 
-Correct core fact, invented specifics. That is what 153M parameters and 1.6B
-training tokens buys.
+Fluent and on topic, but the mechanism is wrong. That is what 204M parameters
+and 10B training tokens buys.
 
 ## Notes
 

@@ -30,13 +30,15 @@ import torch
 import tiktoken
 from network import Transformer, strip_obsolete_keys
 
-# Must match main.py for the run that produced transformer_weights.pth
+# Must match main.py for the run that produced the weights (v2, 204M).
 block_size = 1024
-n_embd = 512
+n_embd = 1024
 n_head = 16
-head_size = 32
-num_blocks = 24
-mlp_hidden = 3072
+head_size = 64
+num_blocks = 12
+mlp_hidden = 4096
+activation = 'gelu'
+tie_weights = True
 
 parser = argparse.ArgumentParser()
 parser.add_argument('prompt', nargs='?', default="The process of photosynthesis",
@@ -53,8 +55,7 @@ parser.add_argument('--repetition-penalty', type=float, default=1.15,
                     help="above 1.0 discourages reusing tokens already in the context")
 parser.add_argument('--samples', type=int, default=1,
                     help="how many independent continuations to produce")
-parser.add_argument('--weights', default='transformer_weights.batched.pth',
-                    help="converted weights; see convert_checkpoint.py")
+parser.add_argument('--weights', default='transformer_weights_v2.pth')
 args = parser.parse_args()
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -63,7 +64,8 @@ tokenizer = tiktoken.get_encoding("gpt2")
 
 model = Transformer(vocab_size=tokenizer.n_vocab, n_embd=n_embd, block_size=block_size,
                     num_blocks=num_blocks, n_head=n_head, head_size=head_size,
-                    mlp_hidden=mlp_hidden)
+                    mlp_hidden=mlp_hidden, activation=activation,
+                    tie_weights=tie_weights)
 
 state_dict = torch.load(args.weights, map_location='cpu')
 state_dict = {k.removeprefix('_orig_mod.'): v for k, v in state_dict.items()}

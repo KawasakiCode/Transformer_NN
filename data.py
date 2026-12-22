@@ -1,6 +1,6 @@
 """Data loading and preprocessing
-   Build the vocabulary, tokenizers and dictionaries for the dataset
-   Create the X, Y training and test batches for the model
+   Tokenize FineWeb-Edu with the GPT-2 BPE vocabulary (tiktoken, 50,257 tokens)
+   and serve random X, Y training and validation batches for the model
    X size: (batch_size, block_size)
    Y size: (batch_size, block_size)
 
@@ -10,21 +10,12 @@ How to safely change parameters:
   each training sequence. batch_size is independent of the model and can be
   tuned freely for throughput/VRAM (main.py further splits this into
   micro_batch + gradient_accumulation_steps if the full batch doesn't fit).
-- generate_tinystories_dataset(): tokenizes with the GPT-2 BPE vocab via
-  tiktoken (50,257 tokens) and caches results to tinystories.txt (raw text,
-  downloaded once from Hugging Face) and train.bin (tokenized uint16 array).
-  Delete tinystories.txt and/or train.bin to force a re-download/re-tokenize
-  (e.g. after changing which/how many stories to pull) - otherwise the cached
-  files are reused as-is even if you change chunk_size or the story count.
-  chunk_size only affects how much raw text is read into memory at once
-  while tokenizing; it doesn't change the resulting tokens.
 - The returned vocab_size (tokenizer.n_vocab) must be passed into Transformer
   unchanged - it's fixed by the tokenizer, not a tunable hyperparameter.
 - generate_fineweb_edu_dataset(): streams HuggingFaceFW/fineweb-edu
   (sample-10BT, ~10B GPT-2 tokens) and tokenizes incrementally, flushing to
-  fineweb_train.bin in bounded chunks - never holds the full token stream in
-  memory (unlike generate_tinystories_dataset's all_tokens list, which only
-  works because TinyStories is small). The cached .bin is then memory-mapped
+  fineweb_train.bin in bounded chunks, so the full token stream is never held
+  in memory. Delete the .bin to force a re-download. The cache is memory-mapped
   rather than loaded as a dense tensor, since 10B tokens (~40GB as int32)
   doesn't fit in VRAM or comfortably in RAM - get_batch() only ever
   materializes the small sampled micro-batch as a real GPU tensor. Requires
@@ -110,57 +101,6 @@ class BatchPrefetcher:
             pass
 
 
-# Tiny Stories dataset
-def generate_tinystories_dataset():
-    file_path = "tinystories.txt"
-    output_file_path = "train.bin"
-
-    tokenizer = tiktoken.get_encoding("gpt2")
-
-    chunk_size = 10_000_000
-    all_tokens = []
-    
-    # 1. Skip the download if we already built the text file
-    if not os.path.exists(file_path):
-        print("Downloading dataset from Hugging Face...")
-        dataset = load_dataset("roneneldan/TinyStories")
-        
-        # Open strictly for writing
-        with open(file_path, "w", encoding="utf-8") as f:
-            for row in dataset["train"]:
-                f.write(row["text"] + "\n")
-    
-    print(f"Loading data from {file_path}...")
-
-    if not os.path.exists("train.bin"):
-        with open(file_path, "r", encoding="utf-8") as f:
-            while True:
-                text_chunk = f.read(chunk_size)
-                if not text_chunk:
-                    break
-                
-                # Convert text chunk to token IDs
-                ids = tokenizer.encode_ordinary(text_chunk)
-                all_tokens.extend(ids)
-
-        # Convert to uint16 NumPy array and save to disk
-        np_tokens = np.array(all_tokens, dtype=np.uint16)
-        np_tokens.tofile(output_file_path)
-
-        print(f"Saved {len(np_tokens):,} tokens to {output_file_path}")
-    
-    raw_data = np.fromfile("train.bin", dtype=np.uint16)
-
-    n = int(0.9 * len(raw_data))
-    train_data = (
-        torch.from_numpy(raw_data[:n].astype(np.int32)).to(device).contiguous()
-    )
-    test_data = (
-        torch.from_numpy(raw_data[n:].astype(np.int32)).to(device).contiguous()
-    )
-
-    return train_data, test_data, tokenizer.n_vocab
-
 # FineWeb-Edu dataset (sample-10BT, ~10B GPT-2 tokens)
 def _assert_dataset_dir_usable(output_file_path, needed_gb=50):
     """Refuse to start a multi-hour tokenization into the wrong filesystem.
@@ -215,8 +155,8 @@ def generate_fineweb_edu_dataset():
         )
 
         # Flush tokens to disk in bounded chunks instead of accumulating one
-        # giant Python list (as generate_tinystories_dataset does) - at 10B
-        # tokens that list would exhaust RAM long before finishing.
+        # giant Python list - at 10B tokens that list would exhaust RAM long
+        # before finishing.
         flush_every = 1_000_000
         token_buffer = []
         total_tokens = 0

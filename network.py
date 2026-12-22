@@ -11,13 +11,12 @@ How to safely change parameters (all passed into Transformer(...) from main.py):
 - n_head, head_size: head_size is INDEPENDENT of n_embd/n_head here (the proj
   layer in attention.py maps num_heads*head_size -> n_embd), so you can freely
   pick any n_head/head_size combination without needing n_embd % n_head == 0.
-  If head_size is left as None, it falls back to the old tied behavior
-  (n_embd // n_head).
+  If head_size is left as None, it defaults to n_embd // n_head.
 - mlp_hidden: width of the MLP's hidden layer, defaults to 4 * n_embd. Safe to
   change independently of n_embd/num_blocks/n_head.
 - block_size must match the block_size used when building the training batches
   (data.py) and stay fixed for a given set of saved weights - it sizes the
-  causal mask buffer (attention.py) and the positional embedding table.
+  positional embedding table.
 - vocab_size must match whatever tokenizer/vocab produced your training data
   (see data.py). Mismatches here or in the above show up as size-mismatch
   errors when loading a saved state_dict (see generate.py).
@@ -34,20 +33,18 @@ from attention import MultiHeadAttention
 
 
 def strip_obsolete_keys(state_dict):
-    """Drop state_dict entries the current model no longer has.
+    """Drop causal-mask ('tril') buffers from a state_dict.
 
-    Checkpoints written before attention.py moved to
-    scaled_dot_product_attention contain a per-head 'tril' causal-mask buffer.
-    Those are 384 identical 1024x1024 triangles - 1.61GB of pure dead weight -
-    and load_state_dict rejects them as unexpected keys. Dropping them makes
-    old checkpoints load, and newly saved ones are 1.61GB smaller.
+    The model computes causal masking inside scaled_dot_product_attention and
+    stores no mask, so load_state_dict would reject these as unexpected keys.
+    A no-op on checkpoints this code writes.
     """
     return {k: v for k, v in state_dict.items() if not k.endswith('.tril')}
 
 class Transformer(nn.Module):
     def __init__(self, vocab_size, n_embd, block_size, num_blocks,
                  n_head=6, head_size=None, mlp_hidden=None,
-                 activation='relu', tie_weights=False):
+                 activation='gelu', tie_weights=True):
         super().__init__()
 
         self.token_embedding_table = nn.Embedding(vocab_size, n_embd)
@@ -71,17 +68,15 @@ class Transformer(nn.Module):
             # projection, as GPT-2 does. Saves vocab_size * n_embd parameters
             # and is known to help at small scale, because the embedding then
             # receives gradient from both the input and the output path rather
-            # than only the input. Default off so that models trained untied
-            # keep loading and behaving as before.
+            # than only the input.
             self.ln_head.weight = self.token_embedding_table.weight
 
         # GPT-2's initialisation, std=0.02 everywhere. This is not cosmetic:
         # PyTorch's defaults are mismatched for a tied model, because
         # nn.Embedding initialises to normal_(0, 1) while nn.Linear gives
-        # std ~0.018. Sharing one matrix between them therefore left the
-        # output projection ~55x too large, and the loss at initialisation was
-        # 646 instead of ln(vocab_size) = 10.8 - a starting point training
-        # would have spent a long time merely recovering from.
+        # std ~0.018. Sharing one matrix between them under the defaults leaves
+        # the output projection ~55x too large and the loss at initialisation
+        # in the hundreds instead of ln(vocab_size) = 10.8.
         self.apply(self._init_weights)
 
         # Scale the two projections that write into the residual stream by
@@ -237,28 +232,23 @@ class Transformer(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, n_embd, hidden=None, activation='relu'):
+    def __init__(self, n_embd, hidden=None, activation='gelu'):
         super().__init__()
         hidden = hidden or 4 * n_embd
-        # GELU is what GPT-2 and essentially every transformer since uses;
-        # ReLU remains the default only so that weights trained with it keep
-        # behaving identically. Swapping activation adds no parameters, so a
-        # checkpoint trained under one will load silently under the other and
-        # quietly compute something different - hence an explicit choice
-        # rather than a change of default.
+        # GELU is the standard transformer activation and what main.py uses.
+        # Swapping activation adds no parameters, so a checkpoint trained under
+        # one will load silently under the other and quietly compute something
+        # different - always match it to the run that produced the weights.
         act = {'relu': nn.ReLU, 'gelu': nn.GELU}[activation]
         self.net = nn.Sequential(
             nn.Linear(n_embd, hidden),
             act(),
             nn.Linear(hidden, n_embd),
-            # Dropout disabled. Train and val loss tracked each other for the
-            # whole run, so there was never any overfitting for it to fight -
-            # it was only costing effective capacity and slowing the fit. It
-            # also muddied the metrics, since dropout is active on training
-            # batches but off under model.eval(), which is why val sometimes
-            # read lower than train. Raise this back to 0.1 if a train/val
-            # gap ever actually opens up. Keeping the layer at p=0.0 rather
-            # than deleting it leaves state_dict keys untouched.
+            # Dropout disabled: with ~10B tokens of diverse text the model
+            # does not overfit, so dropout would only cost capacity and slow
+            # the fit. It would also skew train against val, since it is
+            # active on training batches but off under model.eval(). Raise to
+            # 0.1 if a train/val gap opens up.
             nn.Dropout(0.0),
         )
 
@@ -269,7 +259,7 @@ class Block(nn.Module):
     """ Transformer block: communication followed by computation """
 
     def __init__(self, n_embd, n_head, block_size, head_size=None, mlp_hidden=None,
-                 activation='relu'):
+                 activation='gelu'):
         super().__init__()
         # head_size is independent of n_embd/n_head - defaults to the tied
         # n_embd // n_head split only when not given explicitly

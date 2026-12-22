@@ -1,34 +1,21 @@
 """Multi-head causal self-attention.
 
-All heads are computed in one batched projection rather than looped over
-individually. The earlier version registered one Head module per head, each
-owning its own query/key/value matrices, and MultiHeadAttention ran them in a
-Python loop:
+All heads are computed together. Each projection (query, key, value) is a
+single matrix covering every head, and the heads are split out of its output
+by a reshape. One scaled_dot_product_attention call then handles all heads at
+once, with the head dimension riding along as batch.
 
-    out = torch.cat([h(x) for h in self.heads], dim=-1)
-
-That is mathematically identical to what this file now does, but it issued 3
-matmuls per head per layer - 1152 across a 24-block, 16-head model - each one
-a (batch*seq, n_embd) @ (n_embd, head_size) product far too small to occupy a
-GPU. The card finished each in microseconds and idled waiting for the next
-kernel launch, making the model launch-bound rather than compute-bound.
-
-Folding the heads into the tensor shape instead gives 3 matmuls per layer, 72
-across the model, and lets a single scaled_dot_product_attention call cover
-every head at once with the head dimension riding along as batch.
-
-Checkpoints from the per-head layout are convertible without retraining -
-see convert_checkpoint.py.
+This keeps the work in a few large matmuls instead of many small ones. A
+(batch*seq, n_embd) @ (n_embd, head_size) product per head is far too small to
+occupy a GPU, so computing heads separately leaves the card idle between
+kernel launches.
 
 How to safely change parameters:
 - head_size (per-head width) is independent of n_embd/n_head. The projections
   map n_embd -> num_heads*head_size, and proj maps num_heads*head_size back to
-  n_embd, so num_heads*head_size does NOT need to equal n_embd (this is what
-  lets network.py sweep n_head/head_size separately from n_embd).
-- block_size is accepted for signature compatibility but no longer used.
-  Causal masking comes from is_causal=True rather than a registered mask
-  buffer, which also removed 384 identical 1024x1024 float32 triangles
-  (1.61GB) from VRAM and from every checkpoint.
+  n_embd, so num_heads*head_size does NOT need to equal n_embd.
+- block_size is accepted for signature compatibility but not used. Causal
+  masking comes from is_causal=True, so no mask buffer is stored.
 - num_heads should stay small enough that num_heads*head_size doesn't blow up
   the proj layer's parameter count (it scales linearly with that product).
 """
@@ -43,9 +30,7 @@ class MultiHeadAttention(nn.Module):
         self.num_heads = num_heads
         self.head_size = head_size
 
-        # One matrix per projection covering every head. Stacking the old
-        # per-head (head_size, n_embd) matrices along dim 0 gives exactly
-        # these, which is why old checkpoints convert losslessly.
+        # One matrix per projection covering every head.
         inner = num_heads * head_size
         self.query = nn.Linear(n_embd, inner, bias=False)
         self.key = nn.Linear(n_embd, inner, bias=False)
